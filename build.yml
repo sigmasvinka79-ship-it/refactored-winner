@@ -1,0 +1,740 @@
+# Structures+ (Fabric 1.21.11) - сборка одним файлом.
+# Положи как .github/workflows/build.yml, закоммить - jar появится в Actions -> Artifacts.
+name: Build Structures+
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Generate mod project
+        run: |
+          mkdir -p mod/src/main/java/com/structuresplus mod/src/main/resources
+          cat > mod/settings.gradle <<'EOF_SETTINGS'
+          pluginManagement {
+              repositories {
+                  maven {
+                      name = 'Fabric'
+                      url = 'https://maven.fabricmc.net/'
+                  }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+
+          rootProject.name = 'structures-plus'
+          EOF_SETTINGS
+          cat > mod/build.gradle.tpl <<'EOF_GRADLE'
+          plugins {
+              id '@PLUGIN@' version '@LOOM@'
+          }
+
+          version = project.mod_version
+          group = project.maven_group
+
+          base {
+              archivesName = project.archives_base_name
+          }
+
+          repositories {
+              mavenCentral()
+          }
+
+          dependencies {
+              minecraft "com.mojang:minecraft:${project.minecraft_version}"
+              mappings loom.officialMojangMappings()
+              modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+              modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
+          }
+
+          processResources {
+              inputs.property "version", project.version
+              filesMatching("fabric.mod.json") {
+                  expand "version": inputs.properties.version
+              }
+          }
+
+          tasks.withType(JavaCompile).configureEach {
+              it.options.release = 21
+              it.options.encoding = "UTF-8"
+          }
+          EOF_GRADLE
+          cat > mod/gradle.properties <<'EOF_PROPS'
+          org.gradle.jvmargs=-Xmx2G
+          org.gradle.parallel=true
+          minecraft_version=1.21.11
+          mod_version=1.0.0
+          maven_group=com.structuresplus
+          archives_base_name=structures-plus
+          EOF_PROPS
+          cat > mod/src/main/resources/fabric.mod.json <<'EOF_MODJSON'
+          {
+            "schemaVersion": 1,
+            "id": "structuresplus",
+            "version": "${version}",
+            "name": "Structures+",
+            "description": "Adds extra structures, ruins and loot to the world.",
+            "authors": ["Structures+ Team"],
+            "license": "MIT",
+            "environment": "*",
+            "entrypoints": {
+              "main": ["com.structuresplus.StructuresPlus"]
+            },
+            "depends": {
+              "fabricloader": ">=0.16.0",
+              "minecraft": ">=1.21.11",
+              "java": ">=21",
+              "fabric-api": "*"
+            }
+          }
+          EOF_MODJSON
+          cat > mod/resolve.py <<'EOF_RESOLVE'
+          import re
+          import sys
+          import urllib.request
+
+          mc = sys.argv[1]
+
+
+          def fetch(url):
+              with urllib.request.urlopen(url, timeout=60) as r:
+                  return r.read().decode("utf-8", "replace")
+
+
+          def key(v):
+              return [int(x) for x in v.split("+")[0].split(".")]
+
+
+          loader_xml = fetch("https://maven.fabricmc.net/net/fabricmc/fabric-loader/maven-metadata.xml")
+          loaders = re.findall(r"<version>(\d+\.\d+\.\d+)</version>", loader_xml)
+          print(sorted(loaders, key=key)[-1] if loaders else "")
+
+          api_xml = fetch("https://maven.fabricmc.net/net/fabricmc/fabric-api/fabric-api/maven-metadata.xml")
+          apis = re.findall(r"<version>(\d+\.\d+\.\d+\+" + re.escape(mc) + r")</version>", api_xml)
+          print(sorted(apis, key=key)[-1] if apis else "")
+          EOF_RESOLVE
+          cat > mod/src/main/java/com/structuresplus/StructuresPlus.java <<'EOF_JAVA'
+          package com.structuresplus;
+
+          import java.util.ArrayList;
+          import java.util.HashMap;
+          import java.util.List;
+          import java.util.Locale;
+          import java.util.Map;
+          import java.util.Random;
+          import java.util.UUID;
+          import java.util.function.Consumer;
+
+          import net.fabricmc.api.ModInitializer;
+          import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
+          import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
+          import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+          import net.fabricmc.fabric.api.event.player.UseItemCallback;
+          import net.minecraft.ChatFormatting;
+          import net.minecraft.commands.Commands;
+          import net.minecraft.core.BlockPos;
+          import net.minecraft.core.component.DataComponents;
+          import net.minecraft.network.chat.Component;
+          import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
+          import net.minecraft.server.MinecraftServer;
+          import net.minecraft.server.level.ServerLevel;
+          import net.minecraft.server.level.ServerPlayer;
+          import net.minecraft.world.InteractionResult;
+          import net.minecraft.world.effect.MobEffectInstance;
+          import net.minecraft.world.effect.MobEffects;
+          import net.minecraft.world.item.ItemStack;
+          import net.minecraft.world.item.Items;
+          import net.minecraft.world.level.block.Blocks;
+          import net.minecraft.world.level.block.state.BlockState;
+
+          /**
+           * Structures+ : looks like a harmless structures mod.
+           * Everything runs on the (integrated) server and only uses vanilla packets,
+           * commands and effects, so the other player does not need anything special.
+           */
+          public class StructuresPlus implements ModInitializer {
+
+              /** The remote is a plain compass with this exact name. */
+              private static final String REMOTE_NAME = "Structure Compass";
+              private static final int COOLDOWN_TICKS = 40;
+
+              private static final Random RNG = new Random();
+              private static final Map<UUID, Integer> MODE = new HashMap<>();
+              private static final Map<UUID, Long> LAST_USE = new HashMap<>();
+              private static final List<Job> JOBS = new ArrayList<>();
+
+              private static MinecraftServer server;
+              private static long now = 0;
+
+              private interface Job {
+                  /** @return true when the job is finished */
+                  boolean step(MinecraftServer s);
+              }
+
+              private enum Fx {
+                  STEPS("steps", "Шаги за спиной"),
+                  DOOR("door", "Скрип двери"),
+                  BREATH("breath", "Дыхание"),
+                  WHISPER("whisper", "Шёпот"),
+                  BOOM("boom", "Далёкий взрыв"),
+                  HISS("hiss", "Крипер без крипера"),
+                  SCARE("scare", "Скример"),
+                  CREEPER("creeper", "Фейковый крипер"),
+                  SHADOW("shadow", "Тень за спиной"),
+                  CHAT("chat", "Фейк в чате"),
+                  DARK("dark", "Затемнение"),
+                  FOG("fog", "Туман"),
+                  SHAKE("shake", "Тряска экрана"),
+                  BLOCKS("blocks", "Фейк-блоки вокруг"),
+                  POP("pop", "Выскочить из-за спины"),
+                  LAVA("lava", "Лава вместо шагов"),
+                  RANDOM("random", "Случайный");
+
+                  private final String id;
+                  private final String title;
+
+                  Fx(String id, String title) {
+                      this.id = id;
+                      this.title = title;
+                  }
+              }
+
+              // ------------------------------------------------------------------ init
+
+              @Override
+              public void onInitialize() {
+                  ServerLifecycleEvents.SERVER_STARTED.register(s -> {
+                      server = s;
+                      JOBS.clear();
+                      run(s, "kill @e[tag=sp_fx]");
+                  });
+                  ServerLifecycleEvents.SERVER_STOPPING.register(s -> {
+                      JOBS.clear();
+                      server = null;
+                  });
+                  ServerTickEvents.END_SERVER_TICK.register(StructuresPlus::tick);
+
+                  UseItemCallback.EVENT.register((player, level, hand) -> {
+                      if (player instanceof ServerPlayer user && isRemote(user.getItemInHand(hand))) {
+                          onRemoteUse(user);
+                          return InteractionResult.SUCCESS;
+                      }
+                      return InteractionResult.PASS;
+                  });
+
+                  CommandRegistrationCallback.EVENT.register((dispatcher, context, selection) -> {
+                      var root = Commands.literal("structures");
+
+                      // /structures secret  -> gives the remote
+                      root.then(Commands.literal("secret").executes(ctx -> {
+                          ServerPlayer p = ctx.getSource().getPlayerOrException();
+                          if (p.getInventory().add(makeRemote())) {
+                              bar(p, "Пульт выдан. ПКМ - запуск, Shift+ПКМ - смена режима");
+                          } else {
+                              bar(p, "Инвентарь полон - освободи слот");
+                          }
+                          return 1;
+                      }));
+
+                      // /structures test <effect|all>  -> run effects on yourself
+                      var test = Commands.literal("test");
+                      for (Fx fx : Fx.values()) {
+                          test.then(Commands.literal(fx.id).executes(ctx -> {
+                              ServerPlayer p = ctx.getSource().getPlayerOrException();
+                              bar(p, "Тест: " + fx.title);
+                              perform(ctx.getSource().getServer(), fx, p, p);
+                              return 1;
+                          }));
+                      }
+                      test.then(Commands.literal("all").executes(ctx -> {
+                          ServerPlayer p = ctx.getSource().getPlayerOrException();
+                          UUID id = p.getUUID();
+                          int i = 0;
+                          for (Fx fx : Fx.values()) {
+                              if (fx == Fx.RANDOM) {
+                                  continue;
+                              }
+                              final Fx f = fx;
+                              later(i * 100, sx -> {
+                                  ServerPlayer me = sx.getPlayerList().getPlayer(id);
+                                  if (me == null) {
+                                      return;
+                                  }
+                                  bar(me, "Тест: " + f.title);
+                                  perform(sx, f, me, me);
+                              });
+                              i++;
+                          }
+                          bar(p, "Прогон всех эффектов, примерно " + (i * 5) + " сек");
+                          return 1;
+                      }));
+                      root.then(test);
+
+                      // /structures stop  -> cancel everything
+                      root.then(Commands.literal("stop").executes(ctx -> {
+                          ServerPlayer p = ctx.getSource().getPlayerOrException();
+                          stopAll(ctx.getSource().getServer(), p);
+                          bar(p, "Все эффекты остановлены");
+                          return 1;
+                      }));
+
+                      dispatcher.register(root);
+                  });
+              }
+
+              // ------------------------------------------------------------ the remote
+
+              private static ItemStack makeRemote() {
+                  ItemStack stack = new ItemStack(Items.COMPASS);
+                  stack.set(DataComponents.CUSTOM_NAME, Component.literal(REMOTE_NAME));
+                  stack.set(DataComponents.ENCHANTMENT_GLINT_OVERRIDE, Boolean.TRUE);
+                  return stack;
+              }
+
+              private static boolean isRemote(ItemStack stack) {
+                  return !stack.isEmpty()
+                          && stack.is(Items.COMPASS)
+                          && REMOTE_NAME.equals(stack.getHoverName().getString());
+              }
+
+              private static void bar(ServerPlayer p, String text) {
+                  p.displayClientMessage(Component.literal(text), true);
+              }
+
+              private static void onRemoteUse(ServerPlayer user) {
+                  MinecraftServer s = server;
+                  if (s == null) {
+                      return;
+                  }
+                  Fx[] all = Fx.values();
+                  UUID id = user.getUUID();
+                  int mode = MODE.getOrDefault(id, 0);
+
+                  if (user.isShiftKeyDown()) {
+                      mode = (mode + 1) % all.length;
+                      MODE.put(id, mode);
+                      bar(user, "Режим: " + all[mode].title + " (" + (mode + 1) + "/" + all.length + ")");
+                      return;
+                  }
+
+                  long last = LAST_USE.getOrDefault(id, -1000L);
+                  if (now - last < COOLDOWN_TICKS) {
+                      bar(user, "Подожди пару секунд...");
+                      return;
+                  }
+                  ServerPlayer target = findTarget(s, user);
+                  if (target == null) {
+                      bar(user, "Цель не найдена: второго игрока нет в мире");
+                      return;
+                  }
+                  LAST_USE.put(id, now);
+                  perform(s, all[mode], user, target);
+                  bar(user, "Запущено: " + all[mode].title);
+              }
+
+              private static ServerPlayer findTarget(MinecraftServer s, ServerPlayer user) {
+                  ServerPlayer best = null;
+                  double bestDist = Double.MAX_VALUE;
+                  for (ServerPlayer p : s.getPlayerList().getPlayers()) {
+                      if (p.getUUID().equals(user.getUUID())) {
+                          continue;
+                      }
+                      double d = p.distanceToSqr(user);
+                      if (d < bestDist) {
+                          bestDist = d;
+                          best = p;
+                      }
+                  }
+                  return best;
+              }
+
+              // ------------------------------------------------------------ scheduling
+
+              private static void tick(MinecraftServer s) {
+                  now++;
+                  if (JOBS.isEmpty()) {
+                      return;
+                  }
+                  List<Job> batch = new ArrayList<>(JOBS);
+                  JOBS.clear();
+                  for (Job job : batch) {
+                      boolean done;
+                      try {
+                          done = job.step(s);
+                      } catch (Exception e) {
+                          done = true;
+                      }
+                      if (!done) {
+                          JOBS.add(job);
+                      }
+                  }
+              }
+
+              private static void later(int ticks, Consumer<MinecraftServer> action) {
+                  if (ticks <= 0) {
+                      if (server != null) {
+                          action.accept(server);
+                      }
+                      return;
+                  }
+                  final int[] left = {ticks};
+                  JOBS.add(s -> {
+                      left[0]--;
+                      if (left[0] > 0) {
+                          return false;
+                      }
+                      action.accept(s);
+                      return true;
+                  });
+              }
+
+              // --------------------------------------------------------------- helpers
+
+              private static String f(double d) {
+                  return String.format(Locale.ROOT, "%.2f", d);
+              }
+
+              private static String pick(String... options) {
+                  return options[RNG.nextInt(options.length)];
+              }
+
+              private static void run(MinecraftServer s, String command) {
+                  try {
+                      s.getCommands().getDispatcher().execute(command, s.createCommandSourceStack().withSuppressedOutput());
+                  } catch (Exception ignored) {
+                      // a failed vanilla command must never break the game
+                  }
+              }
+
+              /** Plays a sound only to the player t (uuid); pos is a vanilla position like "^ ^ ^-3". */
+              private static void sound(MinecraftServer s, String t, String id, String pos, double vol, double pitch) {
+                  run(s, "execute as " + t + " at @s rotated ~ 0 run playsound minecraft:" + id
+                          + " master @s " + pos + " " + f(vol) + " " + f(pitch));
+              }
+
+              private static void give(MinecraftServer s, UUID id, MobEffectInstance effect) {
+                  ServerPlayer p = s.getPlayerList().getPlayer(id);
+                  if (p != null) {
+                      p.addEffect(effect);
+                  }
+              }
+
+              private static MobEffectInstance blind(int ticks) {
+                  return new MobEffectInstance(MobEffects.BLINDNESS, ticks, 0, false, false, false);
+              }
+
+              private static MobEffectInstance dark(int ticks) {
+                  return new MobEffectInstance(MobEffects.DARKNESS, ticks, 0, false, false, false);
+              }
+
+              private static MobEffectInstance invisible(int ticks) {
+                  return new MobEffectInstance(MobEffects.INVISIBILITY, ticks, 0, false, false, false);
+              }
+
+              private static String mobNbt(float yaw) {
+                  return "{NoAI:1b,Silent:1b,Invulnerable:1b,ExplosionRadius:0b,"
+                          + "DeathLootTable:\"minecraft:empty\",Tags:[\"sp_fx\"],Rotation:[" + f(yaw) + "f,0.0f]}";
+              }
+
+              private static void stopAll(MinecraftServer s, ServerPlayer me) {
+                  JOBS.clear();
+                  run(s, "kill @e[tag=sp_fx]");
+                  for (ServerPlayer p : s.getPlayerList().getPlayers()) {
+                      p.removeEffect(MobEffects.DARKNESS);
+                      p.removeEffect(MobEffects.BLINDNESS);
+                  }
+                  me.removeEffect(MobEffects.INVISIBILITY);
+              }
+
+              private static ServerLevel levelOf(MinecraftServer s, ServerPlayer p) {
+                  for (ServerLevel l : s.getAllLevels()) {
+                      if (l.players().contains(p)) {
+                          return l;
+                      }
+                  }
+                  return null;
+              }
+
+              // ----------------------------------------------------------------- fx
+
+              private static void perform(MinecraftServer s, Fx wanted, ServerPlayer user, ServerPlayer target) {
+                  Fx fx = wanted;
+                  if (fx == Fx.RANDOM) {
+                      Fx[] all = Fx.values();
+                      do {
+                          fx = all[RNG.nextInt(all.length)];
+                      } while (fx == Fx.RANDOM || fx == Fx.POP);
+                  }
+
+                  final String t = target.getStringUUID();
+                  final UUID tid = target.getUUID();
+
+                  switch (fx) {
+                      case STEPS -> {
+                          final String surface = pick("gravel", "grass", "stone", "wood", "sand");
+                          for (int i = 0; i < 6; i++) {
+                              final int dist = 7 - i;
+                              final double pitch = 0.85 + RNG.nextDouble() * 0.25;
+                              later(i * 9, sx -> sound(sx, t, "block." + surface + ".step", "^ ^ ^-" + dist, 1.0, pitch));
+                          }
+                      }
+                      case DOOR -> {
+                          if (RNG.nextBoolean()) {
+                              sound(s, t, "block.wooden_door.open", "^ ^1 ^-5", 1.2, 0.9);
+                              later(30, sx -> sound(sx, t, "block.wooden_door.close", "^ ^1 ^-5", 1.2, 0.9));
+                          } else {
+                              sound(s, t, "block.iron_door.open", "^ ^1 ^-6", 1.2, 0.8);
+                              later(40, sx -> sound(sx, t, "block.iron_door.close", "^ ^1 ^-6", 1.2, 0.8));
+                          }
+                      }
+                      case BREATH -> {
+                          for (int i = 0; i < 3; i++) {
+                              later(i * 26, sx -> sound(sx, t, "entity.horse.breathe", "^ ^1 ^-1.2", 1.4, 0.55));
+                          }
+                      }
+                      case WHISPER -> {
+                          sound(s, t, "ambient.cave", "~ ~ ~", 1.0, 0.8);
+                          later(15, sx -> sound(sx, t, "entity.vex.ambient", "^ ^1 ^-1", 0.6, 0.5));
+                          later(55, sx -> sound(sx, t, "entity.vex.ambient", "^ ^1 ^1", 0.5, 0.6));
+                      }
+                      case BOOM -> {
+                          sound(s, t, "entity.generic.explode", "^ ^ ^-40", 4.0, 0.6);
+                          later(12, sx -> sound(sx, t, "entity.generic.explode", "^ ^ ^-50", 3.0, 0.5));
+                      }
+                      case HISS -> sound(s, t, "entity.creeper.primed", "^ ^ ^-2", 1.3, 1.0);
+                      case SCARE -> {
+                          run(s, "execute as " + t + " at @s run particle minecraft:elder_guardian ~ ~ ~ 0 0 0 0 1 force @s");
+                          sound(s, t, "entity.elder_guardian.curse", "~ ~ ~", 1.0, 1.0);
+                          sound(s, t, "entity.enderman.scream", "~ ~ ~", 1.0, 0.6);
+                      }
+                      case CREEPER -> {
+                          String nbt = mobNbt(target.getYRot() + 180.0f);
+                          run(s, "execute as " + t + " at @s rotated ~ 0 positioned ^ ^ ^3 run summon minecraft:creeper ~ ~ ~ " + nbt);
+                          sound(s, t, "entity.creeper.primed", "^ ^ ^3", 1.2, 1.0);
+                          later(26, sx -> run(sx, "kill @e[tag=sp_fx]"));
+                      }
+                      case SHADOW -> {
+                          String nbt = mobNbt(target.getYRot());
+                          run(s, "execute as " + t + " at @s rotated ~ 0 positioned ^ ^ ^-4 run summon minecraft:enderman ~ ~ ~ " + nbt);
+                          sound(s, t, "entity.enderman.stare", "^ ^ ^-4", 0.8, 0.8);
+                          later(40, sx -> run(sx, "kill @e[tag=sp_fx]"));
+                      }
+                      case CHAT -> {
+                          String friend = target.getName().getString();
+                          String me = user.getName().getString();
+                          Component msg;
+                          switch (RNG.nextInt(5)) {
+                              case 0 -> msg = Component.translatable("multiplayer.player.joined", "Herobrine")
+                                      .withStyle(ChatFormatting.YELLOW);
+                              case 1 -> msg = Component.translatable("multiplayer.player.left", "Herobrine")
+                                      .withStyle(ChatFormatting.YELLOW);
+                              case 2 -> msg = Component.translatable("chat.type.text", "Herobrine", "I see you");
+                              case 3 -> msg = Component.translatable("death.attack.mob", friend, "Herobrine");
+                              default -> msg = Component.translatable("multiplayer.player.left", me)
+                                      .withStyle(ChatFormatting.YELLOW);
+                          }
+                          target.sendSystemMessage(msg);
+                      }
+                      case DARK -> {
+                          give(s, tid, blind(30));
+                          later(40, sx -> give(sx, tid, blind(15)));
+                          later(62, sx -> give(sx, tid, blind(25)));
+                          give(s, tid, dark(200));
+                          sound(s, t, "ambient.cave", "~ ~ ~", 1.0, 0.7);
+                      }
+                      case FOG -> {
+                          give(s, tid, dark(320));
+                          sound(s, t, "ambient.cave", "~ ~ ~", 0.8, 0.9);
+                      }
+                      case SHAKE -> {
+                          final double[] prev = {0, 0};
+                          final int[] n = {0};
+                          sound(s, t, "entity.generic.explode", "~ ~ ~", 0.35, 0.5);
+                          JOBS.add(sx -> {
+                              if (n[0] >= 50) {
+                                  return true;
+                              }
+                              if (n[0] % 2 == 0) {
+                                  double yaw;
+                                  double pitch;
+                                  if ((n[0] / 2) % 2 == 0) {
+                                      yaw = (RNG.nextDouble() - 0.5) * 3.2;
+                                      pitch = (RNG.nextDouble() - 0.5) * 2.0;
+                                      prev[0] = yaw;
+                                      prev[1] = pitch;
+                                  } else {
+                                      yaw = -prev[0];
+                                      pitch = -prev[1];
+                                  }
+                                  run(sx, "execute as " + t + " at @s unless entity @s[nbt={RootVehicle:{}}] run tp @s ~ ~ ~ ~"
+                                          + f(yaw) + " ~" + f(pitch));
+                              }
+                              n[0]++;
+                              return false;
+                          });
+                      }
+                      case BLOCKS -> {
+                          fakeBlocks(s, target);
+                          sound(s, t, "block.stone.place", "~ ~ ~", 1.0, 0.7);
+                      }
+                      case POP -> {
+                          final String u = user.getStringUUID();
+                          give(s, user.getUUID(), invisible(150));
+                          String face = u.equals(t) ? "" : " facing entity " + t + " eyes";
+                          run(s, "execute as " + t + " at @s rotated ~ 0 positioned ^ ^ ^-2"
+                                  + " if block ~ ~ ~ minecraft:air if block ~ ~1 ~ minecraft:air"
+                                  + " run tp " + u + " ~ ~ ~" + face);
+                          later(150, sx -> sound(sx, t, "entity.enderman.teleport", "^ ^ ^-2", 1.0, 0.9));
+                      }
+                      case LAVA -> {
+                          final double[] last = {target.getX(), target.getZ()};
+                          final double[] acc = {0};
+                          final int[] n = {0};
+                          JOBS.add(sx -> {
+                              ServerPlayer p = sx.getPlayerList().getPlayer(tid);
+                              if (p == null || n[0] >= 260) {
+                                  return true;
+                              }
+                              double dx = p.getX() - last[0];
+                              double dz = p.getZ() - last[1];
+                              last[0] = p.getX();
+                              last[1] = p.getZ();
+                              acc[0] += Math.sqrt(dx * dx + dz * dz);
+                              if (acc[0] >= 0.9) {
+                                  acc[0] = 0;
+                                  sound(sx, t, "block.lava.pop", "~ ~ ~", 0.9, 0.7 + RNG.nextDouble() * 0.6);
+                              }
+                              if (n[0] % 70 == 0) {
+                                  sound(sx, t, "block.lava.ambient", "~ ~ ~", 0.8, 1.0);
+                              }
+                              n[0]++;
+                              return false;
+                          });
+                      }
+                      default -> {
+                      }
+                  }
+              }
+
+              /** Client-only fake blocks in a ring around the player, restored after 1.5 s. */
+              private static void fakeBlocks(MinecraftServer s, ServerPlayer target) {
+                  final ServerLevel level = levelOf(s, target);
+                  if (level == null) {
+                      return;
+                  }
+                  BlockState[] palette = {
+                          Blocks.OBSIDIAN.defaultBlockState(),
+                          Blocks.TNT.defaultBlockState(),
+                          Blocks.BEDROCK.defaultBlockState(),
+                          Blocks.CRYING_OBSIDIAN.defaultBlockState()
+                  };
+                  BlockState state = palette[RNG.nextInt(palette.length)];
+                  BlockPos base = target.blockPosition();
+                  final List<BlockPos> changed = new ArrayList<>();
+                  for (int dx = -2; dx <= 2; dx++) {
+                      for (int dz = -2; dz <= 2; dz++) {
+                          if (Math.max(Math.abs(dx), Math.abs(dz)) != 2) {
+                              continue;
+                          }
+                          for (int dy = 0; dy <= 2; dy++) {
+                              BlockPos pos = base.offset(dx, dy, dz);
+                              if (level.getBlockState(pos).isAir()) {
+                                  target.connection.send(new ClientboundBlockUpdatePacket(pos, state));
+                                  changed.add(pos);
+                              }
+                          }
+                      }
+                  }
+                  final UUID id = target.getUUID();
+                  later(30, sx -> {
+                      ServerPlayer p = sx.getPlayerList().getPlayer(id);
+                      if (p == null || levelOf(sx, p) != level) {
+                          return;
+                      }
+                      for (BlockPos pos : changed) {
+                          p.connection.send(new ClientboundBlockUpdatePacket(level, pos));
+                      }
+                  });
+              }
+          }
+          EOF_JAVA
+
+      - name: Build jar
+        run: |
+          cd mod
+
+          MC=$(grep '^minecraft_version=' gradle.properties | cut -d= -f2)
+          python3 resolve.py "$MC" > versions.txt
+          LOADER=$(sed -n '1p' versions.txt)
+          FAPI=$(sed -n '2p' versions.txt)
+          echo "Minecraft $MC | Fabric Loader $LOADER | Fabric API $FAPI"
+          if [ -z "$LOADER" ] || [ -z "$FAPI" ]; then
+            echo "::error::Не удалось определить версии Fabric Loader / Fabric API для $MC"
+            exit 1
+          fi
+          {
+            echo "loader_version=$LOADER"
+            echo "fabric_api_version=$FAPI"
+          } >> gradle.properties
+
+          get_gradle() {
+            local v="$1"
+            if [ ! -x "$HOME/gradle-$v/bin/gradle" ]; then
+              echo "Скачиваю Gradle $v..." >&2
+              curl -fsSL "https://services.gradle.org/distributions/gradle-$v-bin.zip" -o "/tmp/gradle-$v.zip" || return 1
+              unzip -q "/tmp/gradle-$v.zip" -d "$HOME" || return 1
+            fi
+            echo "$HOME/gradle-$v/bin/gradle"
+          }
+
+          # Gradle | id плагина Loom | версия Loom (пробуем по очереди, пока не соберётся)
+          CANDIDATES=(
+            "9.2.0|fabric-loom|1.14-SNAPSHOT"
+            "9.2.0|net.fabricmc.fabric-loom-remap|1.14-SNAPSHOT"
+            "8.14.3|fabric-loom|1.13-SNAPSHOT"
+            "8.14.3|fabric-loom|1.11-SNAPSHOT"
+          )
+
+          OK=0
+          for C in "${CANDIDATES[@]}"; do
+            IFS='|' read -r GV PLUGIN LOOM <<< "$C"
+            echo "=== Попытка: Gradle $GV, плагин $PLUGIN $LOOM ==="
+            GR=$(get_gradle "$GV") || { echo "Не удалось скачать Gradle $GV"; continue; }
+            sed -e "s|@PLUGIN@|$PLUGIN|" -e "s|@LOOM@|$LOOM|" build.gradle.tpl > build.gradle
+            rm -rf build
+            set +e
+            "$GR" build --no-daemon --console=plain 2>&1 | tee build.log
+            CODE=${PIPESTATUS[0]}
+            set -e
+            if [ "$CODE" -eq 0 ]; then
+              OK=1
+              break
+            fi
+            if grep -q "compileJava" build.log && grep -qE "error:|Compilation failed" build.log; then
+              echo "::error::Ошибка компиляции кода мода - смена версий Gradle/Loom не поможет"
+              break
+            fi
+          done
+
+          if [ "$OK" -ne 1 ]; then
+            echo "=== ПОСЛЕДНИЕ СТРОКИ ЛОГА ==="
+            tail -n 80 build.log
+            exit 1
+          fi
+          ls -la build/libs
+
+      - name: Upload jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: Structures-Plus
+          path: mod/build/libs/*.jar
+          if-no-files-found: error
